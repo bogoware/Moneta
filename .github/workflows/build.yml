@@ -16,6 +16,9 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # GitHub's OIDC token, which nuget.org exchanges for a key
 
     steps:
     - name: Checkout Repository
@@ -45,6 +48,16 @@ jobs:
       if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
       run: dotnet pack src/Moneta --output nupkgs --no-restore /p:PackageVersion=$VERSION
     
+    # Trusted publishing: nuget.org gives a key valid for one hour to this workflow of this repository, by the policy of
+    # the package's owner, so there is no long-lived key to store or renew
+    # https://learn.microsoft.com/nuget/nuget-org/trusted-publishing
+    - name: Log in to NuGet
+      id: login
+      if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+      with:
+        user: ${{ secrets.NUGET_USER }} # the nuget.org user name of who made the policy, not the email address
+
     - name: Upload nuget packages
       if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-      run: dotnet nuget push nupkgs/*.nupkg -k ${{ secrets.NUGET_API_KEY }} -s https://api.nuget.org/v3/index.json
+      run: dotnet nuget push nupkgs/*.nupkg -k ${{ steps.login.outputs.NUGET_API_KEY }} -s https://api.nuget.org/v3/index.json
