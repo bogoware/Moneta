@@ -1,5 +1,118 @@
 # Moneta
 
+> [!WARNING]
+> **Moneta is retired.** It receives no fixes and no new versions; the published packages stay available on NuGet.
+> Use [NodaMoney](https://github.com/RemyDuijkeren/NodaMoney) instead. The [next section](#moving-to-nodamoney) shows how to keep
+> track of rounding differences with it.
+
+## Moving to NodaMoney
+
+NodaMoney is actively maintained and covers currencies, arithmetic, formatting and splitting. It rounds without reporting the
+difference, but it accepts a custom rounding strategy. The code below uses one to log every difference and to throw when some are
+left unhandled, as `MonetaContext` does. It was tried with NodaMoney 2.11.0 on .NET 10; it is an example, not a supported package.
+
+```csharp
+using System.Collections.Concurrent;
+using NodaMoney;
+using NodaMoney.Context;
+
+public readonly record struct RoundingDifference(decimal Difference, Currency Currency);
+
+public sealed class UnhandledRoundingException(IReadOnlyList<RoundingDifference> differences)
+    : Exception($"{differences.Count} unhandled rounding difference(s).")
+{
+    public IReadOnlyList<RoundingDifference> Differences { get; } = differences;
+}
+
+public sealed class RoundingLedger
+{
+    private static readonly AsyncLocal<RoundingLedger?> Ambient = new();
+    private readonly ConcurrentQueue<RoundingDifference> _differences = new();
+
+    internal static RoundingLedger? Current => Ambient.Value;
+
+    public IReadOnlyList<RoundingDifference> Differences => _differences.ToArray();
+
+    public void Clear() => _differences.Clear();
+
+    internal void Add(RoundingDifference difference) => _differences.Enqueue(difference);
+
+    // The check runs only when body succeeds, so it never hides an exception thrown by body.
+    public static T Run<T>(MoneyContext context, Func<RoundingLedger, T> body)
+    {
+        var previous = Ambient.Value;
+        var ledger = new RoundingLedger();
+        Ambient.Value = ledger;
+        try
+        {
+            using var scope = MoneyContext.CreateScope(context);
+            var result = body(ledger);
+            if (!ledger._differences.IsEmpty) throw new UnhandledRoundingException(ledger.Differences);
+            return result;
+        }
+        finally
+        {
+            Ambient.Value = previous;
+        }
+    }
+}
+
+public sealed record TrackingRounding(MidpointRounding Mode = MidpointRounding.ToEven) : IRoundingStrategy
+{
+    private readonly StandardRounding _inner = new(Mode);
+
+    public decimal Round(decimal amount, Currency currency, int? decimals)
+    {
+        var rounded = _inner.Round(amount, currency, decimals);
+        if (rounded != amount) RoundingLedger.Current?.Add(new(amount - rounded, currency));
+        return rounded;
+    }
+}
+```
+
+Create the context once, at startup, and make it the default, so that amounts created outside `Run` use it too:
+
+```csharp
+var context = MoneyContext.CreateAndSetDefault(options => options.RoundingStrategy = new TrackingRounding());
+
+var finalPrice = RoundingLedger.Run(context, ledger =>
+{
+    var price = new Money(1.12m, "USD") * 12.43424m; // USD 13.93, difference -0.0036512
+
+    foreach (var difference in ledger.Differences)
+    {
+        // Handle the difference as you prefer
+    }
+    ledger.Clear(); // without this, Run throws UnhandledRoundingException
+
+    return price;
+});
+```
+
+Limits to know:
+
+* Differences are logged only inside `RoundingLedger.Run`.
+* A `Run` body must be synchronous: with an `async` body the check would run before the work ends.
+* The digits of a `double` beyond the 15th are lost before rounding and are not logged: use `decimal`.
+* `FastMoney` does not use the strategy, so it is not tracked.
+* `Split` adds the remainder to the last part, which can be negative when rounding up.
+* NodaMoney allows 128 contexts per process and never frees them: do not create one per operation.
+
+## Known defects of Moneta
+
+These are present in the last version, 0.0.14, and will not be fixed:
+
+* Amounts given as `float` keep about 7 significant digits and as `double` about 15; the loss is not reported. Use `decimal`.
+* `Split` with integer weights overflows when their sum exceeds the weight type, and returns wrong parts.
+* `Split` reads the weights several times: pass a list or an array, not a sequence that changes between reads.
+* `RoundOff` is inexact for units such as 3 or 7, whose reciprocal has no finite decimal form.
+* `MonetaContext.Dispose()` can replace an exception already being thrown inside the `using` block.
+* The currencies of `IsoCurrencyProvider` are not up to date with ISO 4217.
+
+---
+
+The original documentation follows.
+
 ![Nuget](https://img.shields.io/nuget/dt/Bogoware.Moneta?logo=nuget&style=plastic) ![Nuget](https://img.shields.io/nuget/v/Bogoware.Moneta?style=plastic)
 
 Moneta is a library designed to support monetary calculations in a secure manner.
